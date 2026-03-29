@@ -1,0 +1,171 @@
+<!DOCTYPE html>
+<html lang="he" dir="rtl">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Smart XE Vision Scanner</title>
+    <script async src="https://docs.opencv.org/4.5.4/opencv.js"></script>
+    <style>
+        body { font-family: system-ui; background: #1a1a1a; color: white; text-align: center; margin: 0; padding: 15px; }
+        #video-container { position: relative; width: 100%; max-width: 640px; margin: auto; border: 2px solid #444; }
+        video { width: 100%; display: block; }
+        canvas { position: absolute; top: 0; left: 0; width: 100%; height: 100%; pointer-events: none; }
+        .controls { background: #2a2a2a; padding: 15px; border-radius: 10px; margin-top: 10px; }
+        button { padding: 12px; margin: 5px; border-radius: 8px; border: none; font-weight: bold; cursor: pointer; }
+        .btn-connect { background: #28a745; color: white; }
+        .btn-action { background: #007bff; color: white; }
+        .btn-scan { background: #dc3545; color: white; width: 100%; font-size: 1.2rem; }
+        #status { font-size: 0.8rem; color: #aaa; margin: 10px; }
+        .crosshair { position: absolute; top: 50%; left: 50%; width: 20px; height: 20px; border: 2px solid lime; transform: translate(-50%, -50%); border-radius: 50%; pointer-events: none; }
+    </style>
+</head>
+<body>
+
+    <h2>סורק Smart XE מונחה ראייה</h2>
+    <div id="status">ממתין לחיבור...</div>
+
+    <div id="video-container">
+        <video id="video" autoplay playsinline muted></video>
+        <canvas id="overlay"></canvas>
+        <div class="crosshair"></div>
+    </div>
+
+    <div class="controls">
+        <button class="btn-connect" onclick="connectBT()">1. התחבר לגימבל</button>
+        <button class="btn-action" onclick="startCamera()">2. הפעל מצלמה</button>
+        <hr>
+        <div id="setup-steps">
+            <p>כוון לדף ולחץ על השמירה:</p>
+            <button class="btn-action" onclick="savePoint(1)">שמור דף 1</button>
+            <button class="btn-action" onclick="savePoint(2)">שמור דף 2</button>
+            <button class="btn-action" onclick="savePoint(3)">שמור דף 3</button>
+        </div>
+        <hr>
+        <button class="btn-scan" id="scanBtn" onclick="runAutoScan()" disabled>הפעל סריקה אוטומטית</button>
+    </div>
+
+    <div id="gallery"></div>
+
+    <script>
+        let bleDevice, bleChar;
+        const SERVICE_UUID = "7905f431-b5ce-4e99-a40f-4b1e122d00d0";
+        const CHAR_UUID = "22eac6e9-24d6-4bb5-be44-b36ace7c7bfb";
+
+        let waypoints = {};
+        const video = document.getElementById('video');
+        const overlay = document.getElementById('overlay');
+        const status = document.getElementById('status');
+
+        // פקודות HEX משוערות ל-Smart XE (מבוסס פרוטוקול Aochuan)
+        const CMDS = {
+            STOP: new Uint8Array([0x5A, 0x06, 0x01, 0x00, 0x00, 0x61]),
+            RIGHT: new Uint8Array([0x5A, 0x06, 0x01, 0x01, 0x08, 0x6A]), // מהירות נמוכה לדיוק
+            UP: new Uint8Array([0x5A, 0x06, 0x01, 0x03, 0x08, 0x6C]),
+            DOWN: new Uint8Array([0x5A, 0x06, 0x01, 0x04, 0x08, 0x6D])
+        };
+
+        async function connectBT() {
+            try {
+                status.innerText = "סורק מכשירים...";
+                bleDevice = await navigator.bluetooth.requestDevice({
+                    filters: [{ namePrefix: 'Smart XE' }],
+                    optionalServices: [SERVICE_UUID]
+                });
+                const server = await bleDevice.gatt.connect();
+                const service = await server.getPrimaryService(SERVICE_UUID);
+                bleChar = await service.getCharacteristic(CHAR_UUID);
+                status.innerText = "גימבל מחובר!";
+                document.getElementById('scanBtn').disabled = false;
+            } catch (e) { status.innerText = "שגיאת חיבור: " + e; }
+        }
+
+        async function startCamera() {
+            const stream = await navigator.mediaDevices.getUserMedia({ 
+                video: { facingMode: "environment", zoom: true } 
+            });
+            video.srcObject = stream;
+            status.innerText = "מצלמה פעילה. כוון לדף הראשון.";
+        }
+
+        function savePoint(id) {
+            // כאן נשמור את הקואורדינטות היחסיות או פשוט נגדיר Waypoint
+            waypoints[id] = true; 
+            status.innerText = "נקודה " + id + " נשמרה.";
+        }
+
+        async function sendMove(cmd, ms) {
+            if (!bleChar) return;
+            await bleChar.writeValue(cmd);
+            await new Promise(r => setTimeout(r, ms));
+            await bleChar.writeValue(CMDS.STOP);
+        }
+
+        async function runAutoScan() {
+            for (let id in waypoints) {
+                status.innerText = "עובר לדף " + id + "...";
+                // תנועה גסה ימינה (ניתן לכוונן את ה-MS לפי המרחק בין הדפים)
+                if (id > 1) await sendMove(CMDS.RIGHT, 1500);
+
+                // ניתוח תמונה ותיקון עדין
+                await fineTuneAlignment();
+                
+                // צילום
+                status.innerText = "מצלם דף " + id;
+                capturePhoto(id);
+                await new Promise(r => setTimeout(r, 1000));
+            }
+            status.innerText = "סריקה הושלמה!";
+        }
+
+        async function fineTuneAlignment() {
+            // לוגיקת OpenCV לזיהוי המלבן הלבן
+            for (let i = 0; i < 5; i++) { // עד 5 תיקונים
+                let result = detectPageCenter();
+                if (!result) break;
+
+                let errX = result.x - (overlay.width / 2);
+                let errY = result.y - (overlay.height / 2);
+
+                if (Math.abs(errX) < 20 && Math.abs(errY) < 20) break; // ממורכז
+
+                if (errX > 20) await sendMove(CMDS.RIGHT, 50);
+                if (errY < -20) await sendMove(CMDS.UP, 50);
+                if (errY > 20) await sendMove(CMDS.DOWN, 50);
+            }
+        }
+
+        function detectPageCenter() {
+            if (typeof cv === 'undefined') return null;
+            overlay.width = video.videoWidth;
+            overlay.height = video.videoHeight;
+            let src = cv.imread(video);
+            let dst = new cv.Mat();
+            cv.cvtColor(src, dst, cv.COLOR_RGBA2GRAY);
+            cv.threshold(dst, dst, 200, 255, cv.THRESH_BINARY); // זיהוי לבן
+            let contours = new cv.MatVector();
+            let hierarchy = new cv.Mat();
+            cv.findContours(dst, contours, hierarchy, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_SIMPLE);
+
+            let center = null;
+            if (contours.size() > 0) {
+                let cnt = contours.get(0); // לוקח את המלבן הכי גדול
+                let rect = cv.boundingRect(cnt);
+                center = { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 };
+            }
+            src.delete(); dst.delete(); contours.delete(); hierarchy.delete();
+            return center;
+        }
+
+        function capturePhoto(id) {
+            const canvas = document.createElement('canvas');
+            canvas.width = video.videoWidth;
+            canvas.height = video.videoHeight;
+            canvas.getContext('2d').drawImage(video, 0, 0);
+            const link = document.createElement('a');
+            link.download = `Paper_${id}.jpg`;
+            link.href = canvas.toDataUrl();
+            link.click();
+        }
+    </script>
+</body>
+</html>
